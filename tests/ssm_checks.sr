@@ -1,0 +1,509 @@
+import * from math;
+
+import * from ndarray;
+
+import * from discretization;
+import * from system;
+import * from recurrence;
+import * from kernel;
+import * from scan;
+import * from selective;
+import * from layer;
+
+import { ArgumentException, InvalidOperationException, LengthException } from exception;
+
+void main() {
+    discretizationChecks();
+    transitionChecks();
+    recurrenceChecks();
+    kernelChecks();
+    scanChecks();
+    selectiveChecks();
+    layerChecks();
+    guardChecks();
+    constructorGuardChecks();
+}
+
+// The rules that turn a continuous system into a discrete one.
+void discretizationChecks() {
+    // The positive step size rule keeps every value positive.
+    float64 zero = softplusStep(0.0);
+    printline("softplus of zero: " + zero);
+    requireClose(zero, 0.6931471805599453, 1e-12, "the positive step size of zero");
+
+    float64 small = softplusStep(-20.0);
+    printline("softplus of a small value: " + small);
+    requireClose(small, math.exp(-20.0), 1e-15, "the positive step size of a small value");
+
+    float64 large = softplusStep(50.0);
+    printline("softplus of a large value: " + large);
+    requireClose(large, 50.0, 1e-12, "the positive step size of a large value");
+
+    // The rule and its own inverse answer each other.
+    float64 back = inverseSoftplusStep(softplusStep(0.3));
+    printline("the step size rule and its inverse: " + back);
+    requireClose(back, 0.3, 1e-9, "the step size rule and its inverse");
+
+    // The exact rule keeps the state where the continuous system leaves it.
+    float64[] exact = diagonalStateFactors([-1.0, -2.0], 0.5, DiscretizationKind.Exact);
+    printline("exact factors: " + exact[0] + ", " + exact[1]);
+    requireClose(exact[0], math.exp(-0.5), 1e-12, "the exact factor of the first state");
+    requireClose(exact[1], math.exp(-1.0), 1e-12, "the exact factor of the second state");
+
+    // The forward rule moves the state by the step times its derivative.
+    float64[] euler = diagonalStateFactors([-1.0, -2.0], 0.5, DiscretizationKind.Euler);
+    printline("forward factors: " + euler[0] + ", " + euler[1]);
+    requireClose(euler[0], 0.5, 1e-12, "the forward factor of the first state");
+    requireClose(euler[1], 0.0, 1e-12, "the forward factor of the second state");
+
+    // The trapezoidal rule moves the state by the step times the average of
+    // the derivative at the two ends of the step.
+    float64[] bilinear = diagonalStateFactors([-1.0, -2.0], 0.5, DiscretizationKind.Bilinear);
+    printline("trapezoidal factors: " + bilinear[0] + ", " + bilinear[1]);
+    requireClose(bilinear[0], 0.6, 1e-12, "the trapezoidal factor of the first state");
+    requireClose(bilinear[1], 1.0 / 3.0, 1e-12, "the trapezoidal factor of the second state");
+
+    // The input reaches the state in a different way under every rule.
+    float64[] exactInput = diagonalInputVector([1.0, 1.0], [-1.0, -2.0], 0.5, DiscretizationKind.Exact);
+    printline("exact input: " + exactInput[0] + ", " + exactInput[1]);
+    requireClose(exactInput[0], 1.0 - math.exp(-0.5), 1e-12, "the exact input of the first state");
+    requireClose(exactInput[1], (1.0 - math.exp(-1.0)) / 2.0, 1e-12, "the exact input of the second state");
+
+    float64[] eulerInput = diagonalInputVector([1.0, 1.0], [-1.0, -2.0], 0.5, DiscretizationKind.Euler);
+    printline("forward input: " + eulerInput[0] + ", " + eulerInput[1]);
+    requireClose(eulerInput[0], 0.5, 1e-12, "the forward input of the first state");
+    requireClose(eulerInput[1], 0.5, 1e-12, "the forward input of the second state");
+
+    float64[] bilinearInput = diagonalInputVector([1.0, 1.0], [-1.0, -2.0], 0.5, DiscretizationKind.Bilinear);
+    printline("trapezoidal input: " + bilinearInput[0] + ", " + bilinearInput[1]);
+    requireClose(bilinearInput[0], 0.4, 1e-12, "the trapezoidal input of the first state");
+    requireClose(bilinearInput[1], 1.0 / 3.0, 1e-12, "the trapezoidal input of the second state");
+
+    // A state that does not move keeps the whole input over the step.
+    float64[] still = diagonalInputVector([1.0], [0.0], 0.5, DiscretizationKind.Exact);
+    printline("the input of a state that does not move: " + still[0]);
+    requireClose(still[0], 0.5, 1e-12, "the exact input of a state that does not move");
+
+    // The dense form and the diagonal form answer the same factors when the
+    // matrix is diagonal.
+    Matrix diagonal = Matrix.fromRows([[-1.0, 0.0], [0.0, -2.0]]);
+    Matrix denseBilinear = denseTransitionMatrix(diagonal, 0.5, DiscretizationKind.Bilinear);
+    printline("dense trapezoidal factors: " + denseBilinear.at(0, 0) + ", " + denseBilinear.at(1, 1));
+    requireClose(denseBilinear.at(0, 0), bilinear[0], 1e-12, "the dense trapezoidal factor of the first state");
+    requireClose(denseBilinear.at(1, 1), bilinear[1], 1e-12, "the dense trapezoidal factor of the second state");
+    requireClose(denseBilinear.at(0, 1), 0.0, 1e-12, "the dense trapezoidal factor of a cell off the diagonal");
+
+    float64[] denseInput = denseInputVector(diagonal, [1.0, 1.0], 0.5, DiscretizationKind.Bilinear);
+    printline("dense trapezoidal input: " + denseInput[0] + ", " + denseInput[1]);
+    requireClose(denseInput[0], bilinearInput[0], 1e-12, "the dense trapezoidal input of the first state");
+    requireClose(denseInput[1], bilinearInput[1], 1e-12, "the dense trapezoidal input of the second state");
+
+    // The dense form under the forward rule is the identity plus the step
+    // times the continuous matrix.
+    Matrix denseEuler = denseTransitionMatrix(diagonal, 0.5, DiscretizationKind.Euler);
+    printline("dense forward factors: " + denseEuler.at(0, 0) + ", " + denseEuler.at(1, 1));
+    requireClose(denseEuler.at(0, 0), 0.5, 1e-12, "the dense forward factor of the first state");
+    requireClose(denseEuler.at(1, 1), 0.0, 1e-12, "the dense forward factor of the second state");
+}
+
+// The system that holds the transition and reads the state.
+void transitionChecks() {
+    StateTransition diagonal = diagonalTransition([0.5, 0.25], [1.0, 2.0], [1.0, -1.0], 0.5);
+    printline("the system holds " + diagonal.stateSize() + " states");
+    requireTrue(diagonal.isDiagonal(), "the system holds one factor per state");
+    requireClose(diagonal.skip(), 0.5, 1e-12, "the skip of the system");
+
+    float64[] start = diagonal.initialState();
+    printline("the state the system starts from: " + start);
+    requireClose(start[0], 0.0, 1e-12, "the first component of the starting state");
+    requireClose(start[1], 0.0, 1e-12, "the second component of the starting state");
+
+    float64[] next = diagonal.advance([0.0, 0.0], 1.0);
+    printline("the state after one step: " + next);
+    requireClose(next[0], 1.0, 1e-12, "the first component of the state after one step");
+    requireClose(next[1], 2.0, 1e-12, "the second component of the state after one step");
+    requireClose(diagonal.stateOutput(next), -1.0, 1e-12, "the output of the state after one step");
+    requireClose(diagonal.output(next, 1.0), -0.5, 1e-12, "the output of the state and the input after one step");
+
+    // The dense form of the same system answers the same values.
+    StateTransition dense = denseTransition(Matrix.fromRows([[0.5, 0.0], [0.0, 0.25]]), [1.0, 2.0], [1.0, -1.0], 0.5);
+    printline("the dense system holds " + dense.stateSize() + " states");
+    requireTrue(!dense.isDiagonal(), "the dense system holds a matrix");
+    float64[] denseNext = dense.advance([0.0, 0.0], 1.0);
+    requireClose(denseNext[0], 1.0, 1e-12, "the first component of the dense state after one step");
+    requireClose(denseNext[1], 2.0, 1e-12, "the second component of the dense state after one step");
+    requireClose(dense.stateOutput(denseNext), -1.0, 1e-12, "the output of the dense state after one step");
+
+    // The transition of a system with a diagonal and a correction of a small
+    // rank is the diagonal with the correction subtracted from it.
+    Matrix structured = structuredTransitionMatrix([-1.0, -2.0], [[0.5, 0.0]], [[1.0, 2.0]]);
+    printline("the structured transition: " + structured.at(0, 0) + ", " + structured.at(0, 1) + ", " + structured.at(1, 1));
+    requireClose(structured.at(0, 0), -1.5, 1e-12, "the first cell of the structured transition");
+    requireClose(structured.at(0, 1), -1.0, 1e-12, "the second cell of the structured transition");
+    requireClose(structured.at(1, 0), 0.0, 1e-12, "the third cell of the structured transition");
+    requireClose(structured.at(1, 1), -2.0, 1e-12, "the fourth cell of the structured transition");
+}
+
+// The answers of a system over a sequence of inputs.
+void recurrenceChecks() {
+    StateTransition transition = diagonalTransition([0.5], [1.0], [1.0], 0.25);
+    float64[] outputs = runTransition(transition, [1.0, 2.0, 3.0]);
+    printline("the outputs of the sequence: " + outputs[0] + ", " + outputs[1] + ", " + outputs[2]);
+    requireClose(outputs[0], 1.25, 1e-12, "the output of the first position");
+    requireClose(outputs[1], 3.0, 1e-12, "the output of the second position");
+    requireClose(outputs[2], 5.0, 1e-12, "the output of the third position");
+
+    // A system that starts from a state the caller holds answers from it.
+    float64[] fromState = runTransitionFrom(transition, [4.0], [1.0]);
+    printline("the output from a state the caller holds: " + fromState[0]);
+    requireClose(fromState[0], 3.25, 1e-12, "the output of the first position from a state the caller holds");
+
+    // The run answers the state the system ends in.
+    TransitionRun run = runTransitionWithState(transition, [1.0, 2.0, 3.0]);
+    float64[] finalState = run.finalState();
+    printline("the state the system ends in: " + finalState[0]);
+    requireClose(finalState[0], 4.25, 1e-12, "the state the system ends in");
+
+    // A system that is read one position at a time answers the same values.
+    float64[] state = transition.initialState();
+    float64[] stepped = [];
+    for (int position = 0; position < 3; position++) {
+        state = transition.advance(state, float64(position + 1));
+        stepped.add(transition.output(state, float64(position + 1)));
+    }
+    printline("the outputs of the stepped system: " + stepped[0] + ", " + stepped[1] + ", " + stepped[2]);
+    for (int position = 0; position < 3; position++) {
+        requireClose(stepped[position], outputs[position], 1e-12, "the stepped output of the position " + position);
+    }
+}
+
+// The response of a system and the convolution it stands for.
+void kernelChecks() {
+    StateTransition transition = diagonalTransition([0.5], [1.0], [1.0], 0.25);
+    float64[] kernel = transitionKernel(transition, 4);
+    printline("the response of the system: " + kernel[0] + ", " + kernel[1] + ", " + kernel[2] + ", " + kernel[3]);
+    requireClose(kernel[0], 1.0, 1e-12, "the response at the lag of zero");
+    requireClose(kernel[1], 0.5, 1e-12, "the response at the lag of one");
+    requireClose(kernel[2], 0.25, 1e-12, "the response at the lag of two");
+    requireClose(kernel[3], 0.125, 1e-12, "the response at the lag of three");
+
+    // The convolution of the response with the inputs answers the same as
+    // the recurrence.
+    float64[] inputs = [1.0, 2.0, 3.0];
+    float64[] convolution = runTransitionByKernel(transition, inputs);
+    float64[] recurrence = runTransition(transition, inputs);
+    printline("the outputs of the convolution: " + convolution[0] + ", " + convolution[1] + ", " + convolution[2]);
+    for (int position = 0; position < 3; position++) {
+        requireClose(convolution[position], recurrence[position], 1e-12, "the convolved output of the position " + position);
+    }
+
+    // The dense form answers the same response as the diagonal form.
+    StateTransition dense = denseTransition(Matrix.fromRows([[0.5]]), [1.0], [1.0], 0.25);
+    float64[] denseKernel = transitionKernel(dense, 4);
+    printline("the response of the dense system: " + denseKernel[0] + ", " + denseKernel[1]);
+    requireClose(denseKernel[0], kernel[0], 1e-12, "the dense response at the lag of zero");
+    requireClose(denseKernel[1], kernel[1], 1e-12, "the dense response at the lag of one");
+    requireClose(denseKernel[3], kernel[3], 1e-12, "the dense response at the lag of three");
+
+    // A system with two states answers a response that is the sum of the
+    // responses of its states.
+    StateTransition pair = diagonalTransition([0.5, 0.25], [1.0, 2.0], [1.0, -1.0], 0.0);
+    float64[] pairKernel = transitionKernel(pair, 3);
+    printline("the response of the pair: " + pairKernel[0] + ", " + pairKernel[1]);
+    requireClose(pairKernel[0], 1.0 - 2.0, 1e-12, "the response of the pair at the lag of zero");
+    requireClose(pairKernel[1], 0.5 - 0.5, 1e-12, "the response of the pair at the lag of one");
+}
+
+// The scan of the first-order recurrence.
+void scanChecks() {
+    float64[] factors = [0.5, 0.5, 0.5];
+    float64[] terms = [1.0, 1.0, 1.0];
+
+    float64[] sequential = scanSequential(factors, terms);
+    printline("the sequential scan: " + sequential[0] + ", " + sequential[1] + ", " + sequential[2]);
+    requireClose(sequential[0], 1.0, 1e-12, "the sequential scan at the first position");
+    requireClose(sequential[1], 1.5, 1e-12, "the sequential scan at the second position");
+    requireClose(sequential[2], 1.75, 1e-12, "the sequential scan at the third position");
+
+    float64[] parallel = scanParallel(factors, terms);
+    printline("the parallel scan: " + parallel[0] + ", " + parallel[1] + ", " + parallel[2]);
+    for (int position = 0; position < 3; position++) {
+        requireClose(parallel[position], sequential[position], 1e-12, "the parallel scan at the position " + position);
+    }
+
+    // The blocked form answers the same values for every block length.
+    for (int blockLength = 1; blockLength <= 4; blockLength++) {
+        float64[] blocked = scanBlocked(factors, terms, blockLength);
+        for (int position = 0; position < 3; position++) {
+            requireClose(blocked[position], sequential[position], 1e-12, "the blocked scan at the position " + position + " with a block of " + blockLength);
+        }
+    }
+    float64[] blocked = scanBlocked(factors, terms, 2);
+    printline("the blocked scan: " + blocked[0] + ", " + blocked[1] + ", " + blocked[2]);
+    requireClose(blocked[2], 1.75, 1e-12, "the blocked scan at the third position");
+
+    // The scan of a recurrence whose state holds one value per component
+    // keeps the components apart.
+    float64[][] componentFactors = [[0.5, 2.0], [0.5, 2.0], [0.5, 2.0]];
+    float64[][] componentTerms = [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]];
+    float64[][] components = scanComponentsSequential(componentFactors, componentTerms);
+    printline("the scan of the components: " + components[0][0] + ", " + components[0][1] + ", " + components[1][1]);
+    requireClose(components[0][0], 1.0, 1e-12, "the first component at the first position");
+    requireClose(components[0][1], 1.0, 1e-12, "the second component at the first position");
+    requireClose(components[1][0], 1.5, 1e-12, "the first component at the second position");
+    requireClose(components[1][1], 3.0, 1e-12, "the second component at the second position");
+
+    float64[][] componentsParallel = scanComponentsParallel(componentFactors, componentTerms);
+    for (int position = 0; position < 3; position++) {
+        for (int component = 0; component < 2; component++) {
+            requireClose(componentsParallel[position][component], components[position][component], 1e-12, "the parallel scan of the components at the position " + position);
+        }
+    }
+
+    float64[][] componentsBlocked = scanComponentsBlocked(componentFactors, componentTerms, 2);
+    for (int position = 0; position < 3; position++) {
+        for (int component = 0; component < 2; component++) {
+            requireClose(componentsBlocked[position][component], components[position][component], 1e-12, "the blocked scan of the components at the position " + position);
+        }
+    }
+}
+
+// The system whose step size and whose input and output vectors are values
+// of their own at every position.
+void selectiveChecks() {
+    float64[] diagonal = [-1.0];
+    float64[] stepSizes = [0.5, 0.5];
+    float64[][] inputVectors = [[1.0], [1.0]];
+    float64[][] outputVectors = [[1.0], [1.0]];
+    float64[] inputs = [1.0, 2.0];
+
+    float64[] outputs = runSelective(diagonal, stepSizes, inputVectors, outputVectors, inputs, 0.0);
+    printline("the outputs of the selective system: " + outputs[0] + ", " + outputs[1]);
+    requireClose(outputs[0], 0.5, 1e-12, "the output of the first position");
+    requireClose(outputs[1], math.exp(-0.5) * 0.5 + 1.0, 1e-12, "the output of the second position");
+
+    // The scan and the blocked form answer the same values.
+    float64[] scanned = runSelectiveByScan(diagonal, stepSizes, inputVectors, outputVectors, inputs, 0.0);
+    for (int position = 0; position < 2; position++) {
+        requireClose(scanned[position], outputs[position], 1e-12, "the scanned output of the position " + position);
+    }
+    float64[] blocked = runSelectiveByBlocks(diagonal, stepSizes, inputVectors, outputVectors, inputs, 0.0, 1);
+    for (int position = 0; position < 2; position++) {
+        requireClose(blocked[position], outputs[position], 1e-12, "the blocked output of the position " + position);
+    }
+
+    // The selective system answers the same as the system whose step size
+    // and whose vectors do not change.
+    StateTransition plain = diagonalTransition(
+        diagonalStateFactors(diagonal, 0.5, DiscretizationKind.Exact),
+        diagonalInputVector([1.0], diagonal, 0.5, DiscretizationKind.Euler),
+        [1.0], 0.0);
+    float64[] plainOutputs = runTransition(plain, inputs);
+    printline("the outputs of the plain system: " + plainOutputs[0] + ", " + plainOutputs[1]);
+    for (int position = 0; position < 2; position++) {
+        requireClose(plainOutputs[position], outputs[position], 1e-12, "the plain output of the position " + position);
+    }
+
+    // The step size of a position is a value of its own.
+    float64[][] factors = selectiveStateFactors([-1.0, -2.0], [0.5, 1.0]);
+    printline("the factors of the selective system: " + factors[0][0] + ", " + factors[1][1]);
+    requireClose(factors[0][0], math.exp(-0.5), 1e-12, "the factor of the first state at the first position");
+    requireClose(factors[1][1], math.exp(-2.0), 1e-12, "the factor of the second state at the second position");
+}
+
+// The layer that holds one system per channel.
+void layerChecks() {
+    RandomSource random = new RandomSource(7);
+    StateSpaceLayer layer = new StateSpaceLayer(3, 2, DiscretizationKind.Bilinear);
+    layer.seed(random, 0.25);
+
+    float64[][] sequence = [[0.5, -0.25, 1.0], [-1.0, 0.5, 0.25], [0.0, 1.5, -0.5]];
+    float64[][] answers = layer.apply(sequence);
+    printline("the layer answers " + answers.length + " positions of " + answers[0].length + " components");
+    requireTrue(answers.length == 3, "the layer answers one vector per position");
+    requireTrue(answers[0].length == 3, "the layer answers as many components as it has channels");
+
+    // The answer of the layer is the projection of the input, the answers of
+    // the systems and the projection of the output.
+    float64[][] expected = expectedLayerAnswer(layer, sequence);
+    printline("the first answer of the layer: " + answers[0][0]);
+    for (int position = 0; position < answers.length; position++) {
+        for (int component = 0; component < answers[position].length; component++) {
+            requireClose(answers[position][component], expected[position][component], 1e-12, "the answer of the position " + position + " at the component " + component);
+        }
+    }
+
+    // A layer whose weights are all zero answers with its output bias.
+    StateSpaceLayer plain = new StateSpaceLayer(2, 1, DiscretizationKind.Euler);
+    plain.setBias(StateSpaceProjection.Output, 0, 7.0);
+    plain.setBias(StateSpaceProjection.Output, 1, -2.0);
+    float64[][] plainAnswers = plain.apply([[1.0, 2.0]]);
+    float64[] plainRow = plainAnswers[0];
+    printline("the answers of a layer whose weights are zero: " + plainRow);
+    requireClose(plainAnswers[0][0], 7.0, 1e-12, "the answer of a layer whose weights are zero");
+    requireClose(plainAnswers[0][1], -2.0, 1e-12, "the second component of the answer of a layer whose weights are zero");
+
+    // The system of a channel is built from the parameters of the channel.
+    StateTransition transition = layer.transitionOfChannel(0);
+    printline("the system of the first channel holds " + transition.stateSize() + " states");
+    float64[] channelFactors = transition.stateFactors();
+    float64[] channelDiagonal = layer.channelDiagonal(0);
+    float64 channelStep = layer.channelStepSize(0);
+    requireClose(channelFactors[0], (1.0 + 0.5 * channelStep * channelDiagonal[0]) / (1.0 - 0.5 * channelStep * channelDiagonal[0]), 1e-12, "the first factor of the system of the first channel");
+}
+
+// The answer of a layer, worked out from the parameters of the layer.
+float64[][] expectedLayerAnswer(StateSpaceLayer layer, float64[][] sequence) {
+    int hiddenSize = layer.hiddenSize();
+
+    float64[][] projected = [];
+    for (int position = 0; position < sequence.length; position++) {
+        float64[] values = [];
+        for (int row = 0; row < hiddenSize; row++) {
+            float64 total = layer.bias(StateSpaceProjection.Input, row);
+            for (int column = 0; column < hiddenSize; column++) {
+                total = total + layer.weight(StateSpaceProjection.Input, row, column) * sequence[position][column];
+            }
+            values.add(total);
+        }
+        projected.add(values);
+    }
+
+    float64[][] channelAnswers = [];
+    for (int channel = 0; channel < hiddenSize; channel++) {
+        float64[] channelInputs = [];
+        for (int position = 0; position < projected.length; position++) {
+            channelInputs.add(projected[position][channel]);
+        }
+        float64[] diagonal = layer.channelDiagonal(channel);
+        float64[] factors = diagonalStateFactors(diagonal, layer.channelStepSize(channel), layer.discretization());
+        float64[] input = diagonalInputVector(layer.channelInputVector(channel), diagonal, layer.channelStepSize(channel), layer.discretization());
+        StateTransition transition = diagonalTransition(factors, input, layer.channelOutputVector(channel), layer.channelSkip(channel));
+        channelAnswers.add(runTransition(transition, channelInputs));
+    }
+
+    float64[][] answers = [];
+    for (int position = 0; position < projected.length; position++) {
+        float64[] values = [];
+        for (int row = 0; row < hiddenSize; row++) {
+            float64 total = layer.bias(StateSpaceProjection.Output, row);
+            for (int channel = 0; channel < hiddenSize; channel++) {
+                total = total + layer.weight(StateSpaceProjection.Output, row, channel) * channelAnswers[channel][position];
+            }
+            values.add(total);
+        }
+        answers.add(values);
+    }
+    return answers;
+}
+
+// The library refuses what it cannot answer.
+void guardChecks() {
+    bool refused = false;
+    try {
+        diagonalStateFactors([-1.0], 0.0, DiscretizationKind.Exact);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("step size refused: " + e.message);
+    }
+    requireTrue(refused, "a step size below the smallest one is refused");
+
+    refused = false;
+    try {
+        diagonalInputVector([1.0, 2.0], [-1.0], 0.5, DiscretizationKind.Exact);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("input refused: " + e.message);
+    }
+    requireTrue(refused, "an input vector of the wrong length is refused");
+
+    refused = false;
+    try {
+        denseTransitionMatrix(Matrix.fromRows([[-1.0, 0.0], [0.0, -2.0]]), 0.5, DiscretizationKind.Exact);
+    } catch (InvalidOperationException e) {
+        refused = true;
+        printline("exact rule refused: " + e.message);
+    }
+    requireTrue(refused, "the exact rule is refused for a dense system");
+
+    refused = false;
+    try {
+        scanSequential([0.5, 0.5], [1.0]);
+    } catch (LengthException e) {
+        refused = true;
+        printline("scan refused: " + e.message);
+    }
+    requireTrue(refused, "a scan whose factors and terms differ in length is refused");
+
+    refused = false;
+    try {
+        scanBlocked([0.5], [1.0], 0);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("block refused: " + e.message);
+    }
+    requireTrue(refused, "a block of no position is refused");
+
+    refused = false;
+    try {
+        StateSpaceLayer narrow = new StateSpaceLayer(2, 1, DiscretizationKind.Euler);
+        narrow.apply([[1.0, 2.0, 3.0]]);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("input refused: " + e.message);
+    }
+    requireTrue(refused, "an input of the wrong length is refused");
+}
+
+// The refusals that come from a constructor.
+//
+// They are collected in the last group of the check program, because a
+// throw inside a constructor does not reach the caller's handler on every
+// engine. The defect is recorded in
+// `language gaps/constructor_exception_handling.md`.
+void constructorGuardChecks() {
+    bool refused = false;
+    try {
+        diagonalTransition([0.5], [1.0, 2.0], [1.0], 0.0);
+    } catch (LengthException e) {
+        refused = true;
+        printline("system refused: " + e.message);
+    }
+    requireTrue(refused, "a system whose vectors do not match its states is refused");
+
+    refused = false;
+    try {
+        new StateSpaceLayer(0, 2, DiscretizationKind.Euler);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("layer refused: " + e.message);
+    }
+    requireTrue(refused, "a layer without channels is refused");
+
+    refused = false;
+    try {
+        new StateSpaceLayer(2, 0, DiscretizationKind.Euler);
+    } catch (ArgumentException e) {
+        refused = true;
+        printline("layer refused: " + e.message);
+    }
+    requireTrue(refused, "a layer without states is refused");
+}
+
+void requireClose(float64 actual, float64 expected, float64 tolerance, string description) {
+    float64 difference = actual - expected;
+    if (difference < 0.0) {
+        difference = -difference;
+    }
+    if (difference > tolerance) {
+        printline("FAIL: " + description + " expected " + expected + " but got " + actual);
+        throw description;
+    }
+}
+
+void requireTrue(bool condition, string description) {
+    if (!condition) {
+        printline("FAIL: " + description);
+        throw description;
+    }
+}

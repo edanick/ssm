@@ -1,0 +1,280 @@
+mod export scan;
+
+import { ArgumentException, LengthException } from exception;
+
+// The prefix scan of a first-order recurrence.
+//
+// The recurrence is
+//
+//     x[t] = factor[t] * x[t-1] + term[t]
+//
+// with a state of nothing before the first position. The scan answers the
+// value of x at every position.
+//
+// Three forms are offered and they answer the same values. The sequential
+// form walks the positions one at a time. The parallel form joins the
+// positions in pairs, then in fours, and so on, so that the number of steps
+// grows with the logarithm of the length of the sequence rather than with
+// the length itself. The blocked form walks the sequence in blocks and
+// carries the state of the blocks it has finished into the block it is on,
+// which lets every block be computed on its own.
+public float64[] scanSequential(float64[] factors, float64[] terms) {
+    requireSameScanSize(factors.length, terms.length);
+    float64[] results = [];
+    float64 state = 0.0;
+    for (int position = 0; position < factors.length; position++) {
+        state = factors[position] * state + terms[position];
+        results.add(state);
+    }
+    return results;
+}
+
+// The prefix scan of a first-order recurrence, computed in parallel.
+//
+// The scan joins the positions in pairs, then in fours, and so on. Every
+// join combines two parts of the sequence: the part that comes first and
+// the part that comes second. The joined part holds the product of the
+// factors of both parts and the value that the second part adds to the
+// value of the first.
+//
+// The answer holds one value per position, in the order of the factors.
+public float64[] scanParallel(float64[] factors, float64[] terms) {
+    requireSameScanSize(factors.length, terms.length);
+    int length = factors.length;
+    float64[] products = [];
+    float64[] values = [];
+    for (int position = 0; position < length; position++) {
+        products.add(factors[position]);
+        values.add(terms[position]);
+    }
+    for (int distance = 1; distance < length; distance = distance * 2) {
+        // The positions are joined from the back towards the front, so that
+        // the part that is joined in still holds the value of the round
+        // before.
+        for (int position = length - 1; position >= distance; position--) {
+            float64 earlierProduct = products[position - distance];
+            float64 earlierValue = values[position - distance];
+            float64 laterProduct = products[position];
+            float64 laterValue = values[position];
+            products[position] = laterProduct * earlierProduct;
+            values[position] = laterProduct * earlierValue + laterValue;
+        }
+    }
+    return values;
+}
+
+// The prefix scan of a first-order recurrence, computed one block at a
+// time.
+//
+// Every block is scanned on its own and the state of the blocks that came
+// before is carried into the block that is on. The state of a block is the
+// product of the factors of the block, so the value of a position of the
+// block is the state that came in multiplied by the product of the factors
+// before the position, plus the value the block found on its own.
+//
+// The answer holds one value per position, in the order of the factors.
+public float64[] scanBlocked(float64[] factors, float64[] terms, int blockLength) {
+    requireSameScanSize(factors.length, terms.length);
+    if (blockLength <= 0) {
+        throw new ArgumentException("a block holds at least one position, not " + blockLength);
+    }
+    float64[] results = [];
+    float64 carried = 0.0;
+    int position = 0;
+    while (position < factors.length) {
+        int end = position + blockLength;
+        if (end > factors.length) {
+            end = factors.length;
+        }
+        float64[] blockFactors = [];
+        float64[] blockTerms = [];
+        for (int index = position; index < end; index++) {
+            blockFactors.add(factors[index]);
+            blockTerms.add(terms[index]);
+        }
+        float64[] local = scanParallel(blockFactors, blockTerms);
+        float64[] products = prefixProducts(blockFactors);
+        for (int index = 0; index < local.length; index++) {
+            results.add(carried * products[index] + local[index]);
+        }
+        carried = carried * products[local.length - 1] + local[local.length - 1];
+        position = end;
+    }
+    return results;
+}
+
+// The prefix scan of a recurrence whose state holds one value per
+// component.
+//
+// The recurrence is
+//
+//     x[t][component] = factor[t][component] * x[t-1][component] + term[t][component]
+//
+// with a state of nothing before the first position. Every component of the
+// state follows its own recurrence, so the scan of one component does not
+// reach the scan of another.
+//
+// The answer holds one vector per position, and every vector holds as many
+// components as the factors hold.
+public float64[][] scanComponentsSequential(float64[][] factors, float64[][] terms) {
+    requireSameScanSize(factors.length, terms.length);
+    int components = componentCount(factors, terms);
+    float64[][] results = [];
+    float64[] state = [];
+    for (int component = 0; component < components; component++) {
+        state.add(0.0);
+    }
+    for (int position = 0; position < factors.length; position++) {
+        if (factors[position].length != components || terms[position].length != components) {
+            throw new LengthException("every position holds " + components + " components, not " + factors[position].length + " and " + terms[position].length);
+        }
+        float64[] next = [];
+        for (int component = 0; component < components; component++) {
+            float64 value = factors[position][component] * state[component] + terms[position][component];
+            state[component] = value;
+            next.add(value);
+        }
+        results.add(next);
+    }
+    return results;
+}
+
+// The prefix scan of a recurrence whose state holds one value per
+// component, computed in parallel.
+//
+// Every component is scanned on its own, and the scan of one component does
+// not reach the scan of another.
+//
+// The answer holds one vector per position, and every vector holds as many
+// components as the factors hold.
+public float64[][] scanComponentsParallel(float64[][] factors, float64[][] terms) {
+    requireSameScanSize(factors.length, terms.length);
+    int components = componentCount(factors, terms);
+    float64[][] results = [];
+    for (int position = 0; position < factors.length; position++) {
+        float64[] row = [];
+        for (int component = 0; component < components; component++) {
+            row.add(0.0);
+        }
+        results.add(row);
+    }
+    for (int component = 0; component < components; component++) {
+        float64[] columnFactors = [];
+        float64[] columnTerms = [];
+        for (int position = 0; position < factors.length; position++) {
+            if (factors[position].length != components || terms[position].length != components) {
+                throw new LengthException("every position holds " + components + " components, not " + factors[position].length + " and " + terms[position].length);
+            }
+            columnFactors.add(factors[position][component]);
+            columnTerms.add(terms[position][component]);
+        }
+        float64[] column = scanParallel(columnFactors, columnTerms);
+        for (int position = 0; position < factors.length; position++) {
+            results[position][component] = column[position];
+        }
+    }
+    return results;
+}
+
+// The prefix scan of a recurrence whose state holds one value per
+// component, computed one block at a time.
+//
+// The answer holds one vector per position, and every vector holds as many
+// components as the factors hold.
+public float64[][] scanComponentsBlocked(float64[][] factors, float64[][] terms, int blockLength) {
+    requireSameScanSize(factors.length, terms.length);
+    int components = componentCount(factors, terms);
+    float64[][] results = [];
+    float64[] carried = [];
+    for (int component = 0; component < components; component++) {
+        carried.add(0.0);
+    }
+    int position = 0;
+    while (position < factors.length) {
+        int end = position + blockLength;
+        if (end > factors.length) {
+            end = factors.length;
+        }
+        float64[][] blockFactors = [];
+        float64[][] blockTerms = [];
+        for (int index = position; index < end; index++) {
+            if (factors[index].length != components || terms[index].length != components) {
+                throw new LengthException("every position holds " + components + " components, not " + factors[index].length + " and " + terms[index].length);
+            }
+            blockFactors.add(factors[index]);
+            blockTerms.add(terms[index]);
+        }
+        float64[][] local = scanComponentsParallel(blockFactors, blockTerms);
+        float64[][] products = prefixProductsOfComponents(blockFactors);
+        for (int index = 0; index < local.length; index++) {
+            float64[] row = [];
+            for (int component = 0; component < components; component++) {
+                row.add(carried[component] * products[index][component] + local[index][component]);
+            }
+            results.add(row);
+        }
+        for (int component = 0; component < components; component++) {
+            carried[component] = carried[component] * products[local.length - 1][component] + local[local.length - 1][component];
+        }
+        position = end;
+    }
+    return results;
+}
+
+// The product of the factors of every prefix of a sequence.
+//
+// The answer holds one value per position. The value of a position is the
+// product of the factors up to and including that position.
+private float64[] prefixProducts(float64[] factors) {
+    float64[] products = [];
+    float64 running = 1.0;
+    for (int index = 0; index < factors.length; index++) {
+        running = running * factors[index];
+        products.add(running);
+    }
+    return products;
+}
+
+// The product of the factors of every prefix of a sequence, one product for
+// every component.
+private float64[][] prefixProductsOfComponents(float64[][] factors) {
+    int components = 0;
+    if (factors.length > 0) {
+        components = factors[0].length;
+    }
+    float64[][] products = [];
+    float64[] running = [];
+    for (int component = 0; component < components; component++) {
+        running.add(1.0);
+    }
+    for (int position = 0; position < factors.length; position++) {
+        float64[] row = [];
+        for (int component = 0; component < components; component++) {
+            running[component] = running[component] * factors[position][component];
+            row.add(running[component]);
+        }
+        products.add(row);
+    }
+    return products;
+}
+
+// The number of components every position of a sequence holds.
+private int componentCount(float64[][] factors, float64[][] terms) {
+    int components = 0;
+    if (factors.length > 0) {
+        components = factors[0].length;
+    }
+    for (int position = 0; position < factors.length; position++) {
+        if (factors[position].length != components || terms[position].length != components) {
+            throw new LengthException("every position holds " + components + " components, not " + factors[position].length + " and " + terms[position].length);
+        }
+    }
+    return components;
+}
+
+// Refuses factors and terms of different lengths.
+private void requireSameScanSize(int factorCount, int termCount) {
+    if (factorCount != termCount) {
+        throw new LengthException("the factors hold " + factorCount + " positions and the terms hold " + termCount);
+    }
+}

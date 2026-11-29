@@ -1,0 +1,322 @@
+mod export layer;
+
+import * from math;
+
+import * from ndarray;
+
+import * from discretization;
+import * from system;
+import * from recurrence;
+
+import { ArgumentException, IndexOutOfRangeException } from exception;
+
+// The projections a layer holds.
+enum StateSpaceProjection {
+    // The projection that turns the input of the layer into the inputs of
+    // the systems it holds.
+    Input,
+    // The projection that turns the outputs of the systems into the output
+    // of the layer.
+    Output
+}
+
+// The smallest step size the layer draws when it is seeded.
+const float64 minimumSeedStepSize = 0.001;
+
+// The largest step size the layer draws when it is seeded.
+const float64 maximumSeedStepSize = 0.1;
+
+// The layer of a state-space model.
+//
+// The layer holds one system per channel. The input of the layer is turned
+// into the input of the systems by a projection, every system answers its
+// own sequence, and the answers are joined by a second projection.
+//
+// The state of every system is its own, so the layer answers one vector per
+// position of the sequence it is given.
+//
+// The systems of the layer are structured: the transition of a system is
+// diagonal, and the states of a system answer at different time scales.
+public class StateSpaceLayer {
+    private prop int hiddenSize;
+    private prop int stateSize;
+    private prop DiscretizationKind kind;
+    private prop Matrix inputWeights;
+    private prop Matrix outputWeights;
+    private prop float64[] inputBias;
+    private prop float64[] outputBias;
+    private prop float64[][] diagonal;
+    private prop float64[][] inputVectors;
+    private prop float64[][] outputVectors;
+    private prop float64[] skips;
+    private prop float64[] stepSizes;
+
+    construct(int hiddenSize, int stateSize, DiscretizationKind kind) {
+        if (hiddenSize <= 0) {
+            throw new ArgumentException("the layer needs at least one channel, not " + hiddenSize);
+        }
+        if (stateSize <= 0) {
+            throw new ArgumentException("the layer needs at least one state per channel, not " + stateSize);
+        }
+        this.hiddenSize = hiddenSize;
+        this.stateSize = stateSize;
+        this.kind = kind;
+        this.inputWeights = new Matrix(hiddenSize, hiddenSize);
+        this.outputWeights = new Matrix(hiddenSize, hiddenSize);
+        this.inputBias = [];
+        this.outputBias = [];
+        this.diagonal = [];
+        this.inputVectors = [];
+        this.outputVectors = [];
+        this.skips = [];
+        this.stepSizes = [];
+        for (int channel = 0; channel < hiddenSize; channel++) {
+            this.inputBias.add(0.0);
+            this.outputBias.add(0.0);
+            this.skips.add(0.0);
+            this.stepSizes.add(minimumSeedStepSize);
+            float64[] channelDiagonal = [];
+            float64[] channelInput = [];
+            float64[] channelOutput = [];
+            for (int state = 0; state < stateSize; state++) {
+                channelDiagonal.add(-float64(state + 1));
+                channelInput.add(1.0);
+                channelOutput.add(1.0);
+            }
+            this.diagonal.add(channelDiagonal);
+            this.inputVectors.add(channelInput);
+            this.outputVectors.add(channelOutput);
+        }
+    }
+
+    // The answer of the layer for a sequence.
+    //
+    // The input of the layer is one vector per position, and every vector
+    // holds as many components as the layer has channels. The answer holds
+    // one vector per position, and every vector holds as many components as
+    // the layer has channels.
+    public float64[][] apply(float64[][] sequence) {
+        float64[][] projected = [];
+        for (int position = 0; position < sequence.length; position++) {
+            if (sequence[position].length != this.hiddenSize) {
+                throw new ArgumentException("the input of the position holds " + sequence[position].length + " components and the layer holds " + this.hiddenSize + " channels");
+            }
+            float64[] values = this.inputWeights.multiplyVector(sequence[position]);
+            for (int component = 0; component < this.hiddenSize; component++) {
+                values[component] = values[component] + this.inputBias[component];
+            }
+            projected.add(values);
+        }
+
+        // Every channel runs its own system over the sequence.
+        float64[][] channelAnswers = [];
+        for (int channel = 0; channel < this.hiddenSize; channel++) {
+            float64[] channelInputs = [];
+            for (int position = 0; position < projected.length; position++) {
+                channelInputs.add(projected[position][channel]);
+            }
+            StateTransition transition = this.transitionOfChannel(channel);
+            channelAnswers.add(runTransition(transition, channelInputs));
+        }
+
+        float64[][] answers = [];
+        for (int position = 0; position < projected.length; position++) {
+            float64[] values = [];
+            for (int row = 0; row < this.hiddenSize; row++) {
+                float64 total = this.outputBias[row];
+                for (int channel = 0; channel < this.hiddenSize; channel++) {
+                    total = total + this.outputWeights.at(row, channel) * channelAnswers[channel][position];
+                }
+                values.add(total);
+            }
+            answers.add(values);
+        }
+        return answers;
+    }
+
+    // Draws the weights of the layer from the given random source.
+    //
+    // The spread is the width of the uniform draw around zero. The step
+    // size of every channel is drawn from the range between the smallest and
+    // the largest step size of the layer, and the diagonal of every channel
+    // holds one value per state, from the slowest state to the fastest.
+    public void seed(RandomSource random, float64 spread) {
+        if (spread < 0.0) {
+            throw new ArgumentException("the spread cannot be negative, not " + spread);
+        }
+        for (int row = 0; row < this.hiddenSize; row++) {
+            for (int column = 0; column < this.hiddenSize; column++) {
+                this.inputWeights.set(row, column, random.nextUniform(-spread, spread));
+                this.outputWeights.set(row, column, random.nextUniform(-spread, spread));
+            }
+        }
+        for (int channel = 0; channel < this.hiddenSize; channel++) {
+            for (int state = 0; state < this.stateSize; state++) {
+                this.inputVectors[channel][state] = random.nextUniform(-spread, spread);
+                this.outputVectors[channel][state] = random.nextUniform(-spread, spread);
+            }
+            this.skips[channel] = random.nextUniform(-spread, spread);
+            float64 lower = math.ln(minimumSeedStepSize);
+            float64 upper = math.ln(maximumSeedStepSize);
+            this.stepSizes[channel] = math.exp(random.nextUniform(lower, upper));
+        }
+    }
+
+    // The system of one channel.
+    //
+    // The system is built from the parameters of the channel and the rule
+    // the layer was made with.
+    public StateTransition transitionOfChannel(int channel) {
+        this.requireChannel(channel);
+        float64[] factors = diagonalStateFactors(this.diagonal[channel], this.stepSizes[channel], this.kind);
+        float64[] input = diagonalInputVector(this.inputVectors[channel], this.diagonal[channel], this.stepSizes[channel], this.kind);
+        return diagonalTransition(factors, input, this.outputVectors[channel], this.skips[channel]);
+    }
+
+    // The weight of one cell of one projection.
+    public float64 weight(StateSpaceProjection projection, int row, int column) {
+        if (projection == StateSpaceProjection.Input) {
+            return this.inputWeights.at(row, column);
+        }
+        return this.outputWeights.at(row, column);
+    }
+
+    // Sets the weight of one cell of one projection.
+    public void setWeight(StateSpaceProjection projection, int row, int column, float64 value) {
+        if (projection == StateSpaceProjection.Input) {
+            this.inputWeights.set(row, column, value);
+            return;
+        }
+        this.outputWeights.set(row, column, value);
+    }
+
+    // The bias of one component of one projection.
+    public float64 bias(StateSpaceProjection projection, int index) {
+        if (projection == StateSpaceProjection.Input) {
+            return this.inputBias[index];
+        }
+        return this.outputBias[index];
+    }
+
+    // Sets the bias of one component of one projection.
+    public void setBias(StateSpaceProjection projection, int index, float64 value) {
+        if (projection == StateSpaceProjection.Input) {
+            this.inputBias[index] = value;
+            return;
+        }
+        this.outputBias[index] = value;
+    }
+
+    // The continuous diagonal of one channel.
+    public float64[] channelDiagonal(int channel) {
+        this.requireChannel(channel);
+        float64[] copy = [];
+        for (int state = 0; state < this.stateSize; state++) {
+            copy.add(this.diagonal[channel][state]);
+        }
+        return copy;
+    }
+
+    // Sets the continuous diagonal of one channel.
+    public void setChannelDiagonal(int channel, float64[] values) {
+        this.requireChannel(channel);
+        if (values.length != this.stateSize) {
+            throw new ArgumentException("the diagonal holds " + values.length + " components and the layer holds " + this.stateSize + " states per channel");
+        }
+        for (int state = 0; state < this.stateSize; state++) {
+            this.diagonal[channel][state] = values[state];
+        }
+    }
+
+    // The continuous input vector of one channel.
+    public float64[] channelInputVector(int channel) {
+        this.requireChannel(channel);
+        float64[] copy = [];
+        for (int state = 0; state < this.stateSize; state++) {
+            copy.add(this.inputVectors[channel][state]);
+        }
+        return copy;
+    }
+
+    // Sets the continuous input vector of one channel.
+    public void setChannelInputVector(int channel, float64[] values) {
+        this.requireChannel(channel);
+        if (values.length != this.stateSize) {
+            throw new ArgumentException("the input vector holds " + values.length + " components and the layer holds " + this.stateSize + " states per channel");
+        }
+        for (int state = 0; state < this.stateSize; state++) {
+            this.inputVectors[channel][state] = values[state];
+        }
+    }
+
+    // The output vector of one channel.
+    public float64[] channelOutputVector(int channel) {
+        this.requireChannel(channel);
+        float64[] copy = [];
+        for (int state = 0; state < this.stateSize; state++) {
+            copy.add(this.outputVectors[channel][state]);
+        }
+        return copy;
+    }
+
+    // Sets the output vector of one channel.
+    public void setChannelOutputVector(int channel, float64[] values) {
+        this.requireChannel(channel);
+        if (values.length != this.stateSize) {
+            throw new ArgumentException("the output vector holds " + values.length + " components and the layer holds " + this.stateSize + " states per channel");
+        }
+        for (int state = 0; state < this.stateSize; state++) {
+            this.outputVectors[channel][state] = values[state];
+        }
+    }
+
+    // The skip of one channel.
+    public float64 channelSkip(int channel) {
+        this.requireChannel(channel);
+        return this.skips[channel];
+    }
+
+    // Sets the skip of one channel.
+    public void setChannelSkip(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.skips[channel] = value;
+    }
+
+    // The step size of one channel.
+    public float64 channelStepSize(int channel) {
+        this.requireChannel(channel);
+        return this.stepSizes[channel];
+    }
+
+    // Sets the step size of one channel.
+    public void setChannelStepSize(int channel, float64 value) {
+        this.requireChannel(channel);
+        if (value < minimumSeedStepSize) {
+            throw new ArgumentException("the step size has to be at least " + minimumSeedStepSize + ", not " + value);
+        }
+        this.stepSizes[channel] = value;
+    }
+
+    // The number of channels the layer holds.
+    public int hiddenSize() {
+        return this.hiddenSize;
+    }
+
+    // The number of states every channel holds.
+    public int stateSize() {
+        return this.stateSize;
+    }
+
+    // The rule the layer turns its continuous systems into discrete ones
+    // with.
+    public DiscretizationKind discretization() {
+        return this.kind;
+    }
+
+    // Refuses a channel the layer does not hold.
+    private void requireChannel(int channel) {
+        if (channel < 0 || channel >= this.hiddenSize) {
+            throw new IndexOutOfRangeException("the layer holds " + this.hiddenSize + " channels, not " + channel);
+        }
+    }
+}

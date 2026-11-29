@@ -1,0 +1,135 @@
+mod export selective;
+
+import * from math;
+
+import * from scan;
+
+import { ArgumentException, LengthException } from exception;
+
+// The state-space system whose step size and whose input and output vectors
+// are values of their own at every position.
+//
+// A system that reads its step size and its input and output vectors from
+// the input is called selective, because the system then treats the
+// positions of the sequence differently from one another. The recurrence
+// stays the same:
+//
+//     x[t] = exp(step[t] * A) * x[t-1] + step[t] * B[t] * u[t]
+//     y[t] = C[t] . x[t] + D * u[t]
+//
+// The state of such a system is still a first-order recurrence, and the
+// scan of the scan module answers it.
+
+// The factors of the states of a selective system.
+//
+// The factor of a state at a position is the exponential of the step size
+// of that position times the continuous value of that state.
+//
+// The answer holds one vector per position, and every vector holds one
+// factor per state.
+public float64[][] selectiveStateFactors(float64[] continuousDiagonal, float64[] stepSizes) {
+    if (continuousDiagonal.length == 0) {
+        throw new ArgumentException("the system needs at least one state, not none");
+    }
+    float64[][] factors = [];
+    for (int position = 0; position < stepSizes.length; position++) {
+        float64[] row = [];
+        for (int state = 0; state < continuousDiagonal.length; state++) {
+            row.add(math.exp(stepSizes[position] * continuousDiagonal[state]));
+        }
+        factors.add(row);
+    }
+    return factors;
+}
+
+// The terms of the recurrence of a selective system.
+//
+// The term of a state at a position is the step size of that position times
+// the component of the input vector of that position times the input of
+// that position.
+//
+// The answer holds one vector per position, and every vector holds one term
+// per state.
+public float64[][] selectiveTerms(float64[] stepSizes, float64[][] inputVectors, float64[] inputs) {
+    if (stepSizes.length != inputs.length) {
+        throw new LengthException("the step sizes hold " + stepSizes.length + " positions and the inputs hold " + inputs.length);
+    }
+    if (inputVectors.length != inputs.length) {
+        throw new LengthException("the input vectors hold " + inputVectors.length + " positions and the inputs hold " + inputs.length);
+    }
+    float64[][] terms = [];
+    for (int position = 0; position < inputs.length; position++) {
+        float64[] row = [];
+        for (int state = 0; state < inputVectors[position].length; state++) {
+            row.add(stepSizes[position] * inputVectors[position][state] * inputs[position]);
+        }
+        terms.add(row);
+    }
+    return terms;
+}
+
+// The outputs of a selective system.
+//
+// The output of a position is the overlap of the output vector of that
+// position with the state of that position, plus the skip times the input
+// of that position.
+//
+// The answer holds one output per position, in the order of the states.
+public float64[] selectiveOutputs(float64[][] states, float64[][] outputVectors, float64[] inputs, float64 skip) {
+    if (states.length != inputs.length) {
+        throw new LengthException("the states hold " + states.length + " positions and the inputs hold " + inputs.length);
+    }
+    if (outputVectors.length != inputs.length) {
+        throw new LengthException("the output vectors hold " + outputVectors.length + " positions and the inputs hold " + inputs.length);
+    }
+    float64[] outputs = [];
+    for (int position = 0; position < inputs.length; position++) {
+        if (states[position].length != outputVectors[position].length) {
+            throw new LengthException("the state of the position holds " + states[position].length + " components and the output vector holds " + outputVectors[position].length);
+        }
+        float64 total = skip * inputs[position];
+        for (int state = 0; state < states[position].length; state++) {
+            total = total + outputVectors[position][state] * states[position][state];
+        }
+        outputs.add(total);
+    }
+    return outputs;
+}
+
+// The outputs of a selective system over a sequence of inputs.
+//
+// The system starts from a state of nothing.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runSelective(float64[] continuousDiagonal, float64[] stepSizes, float64[][] inputVectors, float64[][] outputVectors, float64[] inputs, float64 skip) {
+    float64[][] factors = selectiveStateFactors(continuousDiagonal, stepSizes);
+    float64[][] terms = selectiveTerms(stepSizes, inputVectors, inputs);
+    float64[][] states = scanComponentsSequential(factors, terms);
+    return selectiveOutputs(states, outputVectors, inputs, skip);
+}
+
+// The outputs of a selective system over a sequence of inputs, computed
+// with the parallel scan.
+//
+// The answer is the same as the one of the sequential form.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runSelectiveByScan(float64[] continuousDiagonal, float64[] stepSizes, float64[][] inputVectors, float64[][] outputVectors, float64[] inputs, float64 skip) {
+    float64[][] factors = selectiveStateFactors(continuousDiagonal, stepSizes);
+    float64[][] terms = selectiveTerms(stepSizes, inputVectors, inputs);
+    float64[][] states = scanComponentsParallel(factors, terms);
+    return selectiveOutputs(states, outputVectors, inputs, skip);
+}
+
+// The outputs of a selective system over a sequence of inputs, computed one
+// block at a time.
+//
+// The answer is the same as the one of the sequential form.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runSelectiveByBlocks(float64[] continuousDiagonal, float64[] stepSizes, float64[][] inputVectors, float64[][] outputVectors, float64[] inputs, float64 skip, int blockLength) {
+    float64[][] factors = selectiveStateFactors(continuousDiagonal, stepSizes);
+    float64[][] terms = selectiveTerms(stepSizes, inputVectors, inputs);
+    float64[][] states = scanComponentsBlocked(factors, terms, blockLength);
+    return selectiveOutputs(states, outputVectors, inputs, skip);
+}

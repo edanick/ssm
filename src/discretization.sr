@@ -1,0 +1,338 @@
+mod export discretization;
+
+import * from math;
+
+import * from ndarray;
+
+import { ArgumentException, InvalidOperationException } from exception;
+
+// The ways a continuous-time state-space system becomes a discrete one.
+//
+// A continuous system is
+//
+//     x'(t) = A x(t) + B u(t)
+//     y(t)  = C x(t) + D u(t)
+//
+// where x is the state, u the input and y the output. A discrete system is
+//
+//     x[t+1] = dA x[t] + dB u[t]
+//     y[t]   = dC x[t] + D u[t]
+//
+// The rules below turn A, B and a step size into dA and dB. Every rule
+// describes the same continuous system, and the rules differ only in how
+// well they follow it over one step. The step size is the only measure of
+// time in a discrete system, so every rule needs one.
+enum DiscretizationKind {
+    // The exact rule. The input is held over the step and the state follows
+    // the continuous system exactly.
+    //
+    // The rule needs the exponential of the state matrix. The dense numeric
+    // core holds no matrix exponential, so the rule is offered for the
+    // diagonal form only.
+    Exact,
+    // The forward rule. The state moves by the step times the derivative it
+    // has at the start of the step.
+    Euler,
+    // The trapezoidal rule. The state moves by the step times the average of
+    // the derivative at the two ends of the step.
+    //
+    // The rule needs the inverse of a matrix, which the dense numeric core
+    // does not hold either.
+    Bilinear
+}
+
+// The smallest step size the library accepts. A step of zero would freeze
+// the system where it stands, and a negative step would run it backwards.
+const float64 minimumStepSize = 1e-8;
+
+// The positive step size of a system, drawn from an unconstrained value.
+//
+// The step size of a state-space system is a time scale and cannot be
+// negative, so the value that reaches the system passes through this rule.
+// The rule keeps every value positive and keeps the small values from
+// disappearing into an underflow, because a value far below zero has an
+// exponential that is almost the value itself.
+public float64 softplusStep(float64 value) {
+    if (value > 30.0) {
+        return value;
+    }
+    if (value < -30.0) {
+        return math.exp(value);
+    }
+    return math.ln(1.0 + math.exp(value));
+}
+
+// The value that the positive step size rule turns into the given step size.
+//
+// The rule is its own inverse only in the limit, so the answer is the one
+// that holds exactly: the step size less the logarithm of one minus the
+// exponential of the negative step size.
+public float64 inverseSoftplusStep(float64 value) {
+    if (value <= 0.0) {
+        throw new ArgumentException("the step size has to be positive, not " + value);
+    }
+    return value + math.ln(1.0 - math.exp(-value));
+}
+
+// The discrete state factors of a diagonal continuous system.
+//
+// The continuous diagonal holds one value per state, and every value keeps
+// its own step, because the states of a structured system answer at
+// different time scales.
+//
+// The answer holds one factor per state, in the order of the diagonal.
+public float64[] diagonalStateFactors(float64[] continuousDiagonal, float64 stepSize, DiscretizationKind kind) {
+    requireStateSize(continuousDiagonal.length);
+    requireStepSize(stepSize);
+    float64[] factors = [];
+    for (int index = 0; index < continuousDiagonal.length; index++) {
+        factors.add(stateFactor(continuousDiagonal[index], stepSize, kind));
+    }
+    return factors;
+}
+
+// The discrete input vector of a diagonal continuous system.
+//
+// The input reaches every state of the system through a component of its
+// own. Under the exact rule the input is held over the step, so a state
+// receives the whole area under the input during the step. Under the
+// forward rule a state receives the step times the input. Under the
+// trapezoidal rule a state receives the step times the input, corrected for
+// the derivative the state has at the start of the step.
+//
+// The answer holds one component per state, in the order of the diagonal.
+public float64[] diagonalInputVector(float64[] continuousInput, float64[] continuousDiagonal, float64 stepSize, DiscretizationKind kind) {
+    requireStateSize(continuousDiagonal.length);
+    requireStepSize(stepSize);
+    if (continuousInput.length != continuousDiagonal.length) {
+        throw new ArgumentException("the input holds " + continuousInput.length + " components and the system holds " + continuousDiagonal.length + " states");
+    }
+    float64[] vector = [];
+    for (int index = 0; index < continuousDiagonal.length; index++) {
+        float64 value = continuousDiagonal[index];
+        float64 weight = 1.0;
+        if (kind == DiscretizationKind.Exact) {
+            weight = stateIntegral(value, stepSize);
+        } else if (kind == DiscretizationKind.Euler) {
+            weight = stepSize;
+        } else {
+            weight = stepSize / (1.0 - 0.5 * stepSize * value);
+        }
+        vector.add(continuousInput[index] * weight);
+    }
+    return vector;
+}
+
+// The discrete transition matrix of a dense continuous system.
+//
+// The answer holds the matrix that moves the state from one position to the
+// next. Under the forward rule the matrix is the identity plus the step
+// times the continuous matrix. Under the trapezoidal rule the matrix is the
+// product of the inverse of the backward step and the forward step.
+//
+// The exact rule needs the exponential of the matrix and is refused here.
+public Matrix denseTransitionMatrix(Matrix continuousTransition, float64 stepSize, DiscretizationKind kind) {
+    int size = continuousTransition.rows();
+    requireStateSize(size);
+    if (continuousTransition.columns() != size) {
+        throw new ArgumentException("the transition holds " + continuousTransition.rows() + " rows and " + continuousTransition.columns() + " columns");
+    }
+    requireStepSize(stepSize);
+    if (kind == DiscretizationKind.Exact) {
+        throw new InvalidOperationException("the exact rule needs the exponential of a matrix, which the dense numeric core does not hold");
+    }
+    if (kind == DiscretizationKind.Euler) {
+        return Matrix.identity(size).added(continuousTransition.scaled(stepSize));
+    }
+    Matrix backward = Matrix.identity(size).added(continuousTransition.scaled(-0.5 * stepSize));
+    Matrix forward = Matrix.identity(size).added(continuousTransition.scaled(0.5 * stepSize));
+    return solveLinearSystemMatrix(backward, forward);
+}
+
+// The discrete input vector of a dense continuous system.
+//
+// The answer holds one component per state, in the order of the rows of the
+// transition matrix. Under the forward rule a state receives the step times
+// the input. Under the trapezoidal rule a state receives the step times the
+// input, corrected for the derivative the state has at the start of the
+// step.
+//
+// The exact rule needs the exponential of the matrix and is refused here.
+public float64[] denseInputVector(Matrix continuousTransition, float64[] continuousInput, float64 stepSize, DiscretizationKind kind) {
+    int size = continuousTransition.rows();
+    requireStateSize(size);
+    if (continuousTransition.columns() != size) {
+        throw new ArgumentException("the transition holds " + continuousTransition.rows() + " rows and " + continuousTransition.columns() + " columns");
+    }
+    if (continuousInput.length != size) {
+        throw new ArgumentException("the input holds " + continuousInput.length + " components and the system holds " + size + " states");
+    }
+    requireStepSize(stepSize);
+    if (kind == DiscretizationKind.Exact) {
+        throw new InvalidOperationException("the exact rule needs the exponential of a matrix, which the dense numeric core does not hold");
+    }
+    if (kind == DiscretizationKind.Euler) {
+        float64[] vector = [];
+        for (int index = 0; index < size; index++) {
+            vector.add(stepSize * continuousInput[index]);
+        }
+        return vector;
+    }
+    Matrix backward = Matrix.identity(size).added(continuousTransition.scaled(-0.5 * stepSize));
+    float64[] right = [];
+    for (int index = 0; index < size; index++) {
+        right.add(stepSize * continuousInput[index]);
+    }
+    return solveLinearSystem(backward, right);
+}
+
+// The factor of one state under the given rule.
+//
+// The exact rule keeps the state where the continuous system leaves it. The
+// forward rule moves it by the step times its derivative. The trapezoidal
+// rule moves it by the step times the average of the derivative at the two
+// ends of the step.
+private float64 stateFactor(float64 value, float64 stepSize, DiscretizationKind kind) {
+    if (kind == DiscretizationKind.Exact) {
+        return math.exp(stepSize * value);
+    }
+    if (kind == DiscretizationKind.Euler) {
+        return 1.0 + stepSize * value;
+    }
+    float64 half = 0.5 * stepSize * value;
+    return (1.0 + half) / (1.0 - half);
+}
+
+// The area under one state of a continuous system over one step.
+//
+// The area is the change of the state when the input is held over the step.
+// A state whose value is zero keeps its value, so the area is the step
+// itself. The area of a small step is found by a series, because the
+// difference between the exponential and one loses its significant digits
+// there.
+private float64 stateIntegral(float64 value, float64 stepSize) {
+    if (value == 0.0) {
+        return stepSize;
+    }
+    float64 exponent = stepSize * value;
+    float64 difference = exponentialLessOne(exponent);
+    return difference / value;
+}
+
+// The exponential of a value less one.
+//
+// A small value is answered by its series, which keeps every significant
+// digit of the difference.
+private float64 exponentialLessOne(float64 value) {
+    float64 magnitude = value < 0.0 ? -value : value;
+    if (magnitude < 1e-4) {
+        float64 term = value;
+        float64 total = value;
+        for (int order = 2; order <= 8; order++) {
+            term = term * value / float64(order);
+            total = total + term;
+        }
+        return total;
+    }
+    return math.exp(value) - 1.0;
+}
+
+// The solution of the linear system that the left matrix and the right
+// vector describe.
+//
+// The dense numeric core holds no solver yet, so the elimination is private
+// here. A solver is a dense numerical operation and belongs beside the
+// matrix multiplication of that core, so a later library that needs one
+// should not write a second one.
+private float64[] solveLinearSystem(Matrix left, float64[] right) {
+    int size = left.rows();
+    Matrix coefficients = left.copied();
+    float64[] values = [];
+    for (int row = 0; row < size; row++) {
+        values.add(right[row]);
+    }
+    for (int pivot = 0; pivot < size; pivot++) {
+        // The row with the largest value in the pivot column carries the
+        // elimination, so that the division stays as small as it can.
+        int best = pivot;
+        float64 bestMagnitude = math.abs(coefficients.at(pivot, pivot));
+        for (int row = pivot + 1; row < size; row++) {
+            float64 magnitude = math.abs(coefficients.at(row, pivot));
+            if (magnitude > bestMagnitude) {
+                best = row;
+                bestMagnitude = magnitude;
+            }
+        }
+        if (bestMagnitude < 1e-14) {
+            throw new InvalidOperationException("the transition matrix cannot be inverted, because its rows are not independent");
+        }
+        if (best != pivot) {
+            for (int column = 0; column < size; column++) {
+                float64 swap = coefficients.at(pivot, column);
+                coefficients.set(pivot, column, coefficients.at(best, column));
+                coefficients.set(best, column, swap);
+            }
+            float64 swapValue = values[pivot];
+            values[pivot] = values[best];
+            values[best] = swapValue;
+        }
+        for (int row = pivot + 1; row < size; row++) {
+            float64 factor = coefficients.at(row, pivot) / coefficients.at(pivot, pivot);
+            if (factor == 0.0) {
+                continue;
+            }
+            for (int column = pivot; column < size; column++) {
+                float64 current = coefficients.at(row, column);
+                coefficients.set(row, column, current - factor * coefficients.at(pivot, column));
+            }
+            values[row] = values[row] - factor * values[pivot];
+        }
+    }
+    float64[] answer = [];
+    for (int index = 0; index < size; index++) {
+        answer.add(0.0);
+    }
+    for (int row = size - 1; row >= 0; row--) {
+        float64 total = values[row];
+        for (int column = row + 1; column < size; column++) {
+            total = total - coefficients.at(row, column) * answer[column];
+        }
+        answer[row] = total / coefficients.at(row, row);
+    }
+    return answer;
+}
+
+// The solution of the linear system that the left matrix and the right
+// matrix describe.
+//
+// Every column of the right matrix is a system of its own, and the answer
+// holds one column for every one of them.
+private Matrix solveLinearSystemMatrix(Matrix left, Matrix right) {
+    int size = left.rows();
+    Matrix answer = new Matrix(size, right.columns());
+    for (int column = 0; column < right.columns(); column++) {
+        float64[] rightColumn = [];
+        for (int row = 0; row < size; row++) {
+            rightColumn.add(right.at(row, column));
+        }
+        float64[] solution = solveLinearSystem(left, rightColumn);
+        for (int row = 0; row < size; row++) {
+            answer.set(row, column, solution[row]);
+        }
+    }
+    return answer;
+}
+
+// Refuses a system without states.
+private void requireStateSize(int size) {
+    if (size <= 0) {
+        throw new ArgumentException("the system needs at least one state, not " + size);
+    }
+}
+
+// Refuses a step size that is too small or negative.
+private void requireStepSize(float64 stepSize) {
+    if (stepSize < minimumStepSize) {
+        throw new ArgumentException("the step size has to be at least " + minimumStepSize + ", not " + stepSize);
+    }
+}

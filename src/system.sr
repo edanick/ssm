@@ -1,0 +1,245 @@
+mod export system;
+
+import * from math;
+
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+// The transition of a discrete state-space system.
+//
+// A system holds the transition that moves the state, the vector that lets
+// the input into the state, the vector that reads the state and the skip.
+// The skip is the part of the input that reaches the output without passing
+// through the state.
+//
+// The transition is either diagonal or dense. The diagonal form keeps one
+// factor per state and moves the state in time linear in the size of the
+// state. The dense form holds a whole matrix and moves the state in time
+// quadratic in the size of the state.
+//
+// The two forms answer the same values for the same system, and a caller
+// that holds a dense matrix can read its diagonal and use the diagonal form
+// instead.
+public class StateTransition {
+    private prop float64[] factors;
+    private prop Matrix matrix;
+    private prop float64[] input;
+    private prop float64[] output;
+    private prop float64 skip;
+    private prop bool diagonalForm;
+
+    // The shared constructor of the two forms.
+    //
+    // The factors describe the diagonal form and the matrix describes the
+    // dense form. Exactly one of them describes the transition; the two
+    // functions below are the way to build a system.
+    construct(float64[] stateFactors, Matrix transitionMatrix, float64[] inputVector, float64[] outputVector, float64 skip) {
+        if (stateFactors.length == 0 && transitionMatrix.rows() == 0) {
+            throw new ArgumentException("the system needs a transition, either factors or a matrix");
+        }
+        if (stateFactors.length > 0 && transitionMatrix.rows() > 0) {
+            throw new ArgumentException("the system holds either factors or a matrix, not both");
+        }
+        int size = 0;
+        if (stateFactors.length > 0) {
+            size = stateFactors.length;
+            if (transitionMatrix.columns() != 0) {
+                throw new ArgumentException("the matrix of a diagonal system holds " + transitionMatrix.columns() + " columns and none are used");
+            }
+        } else {
+            size = transitionMatrix.rows();
+            if (transitionMatrix.columns() != size) {
+                throw new ArgumentException("the transition holds " + transitionMatrix.rows() + " rows and " + transitionMatrix.columns() + " columns");
+            }
+        }
+        if (inputVector.length != size) {
+            throw new LengthException("the input vector holds " + inputVector.length + " components and the system holds " + size + " states");
+        }
+        if (outputVector.length != size) {
+            throw new LengthException("the output vector holds " + outputVector.length + " components and the system holds " + size + " states");
+        }
+        this.factors = stateFactors;
+        this.matrix = transitionMatrix;
+        this.input = inputVector;
+        this.output = outputVector;
+        this.skip = skip;
+        this.diagonalForm = stateFactors.length > 0;
+    }
+
+    // Whether the state moves on one factor per state.
+    public bool isDiagonal() {
+        return this.diagonalForm;
+    }
+
+    // The number of states the system holds.
+    public int stateSize() {
+        if (this.diagonalForm) {
+            return this.factors.length;
+        }
+        return this.matrix.rows();
+    }
+
+    // The state the system starts from.
+    //
+    // The system starts from a state of nothing, so that the first position
+    // of a sequence is answered from the input alone.
+    public float64[] initialState() {
+        float64[] state = [];
+        for (int index = 0; index < this.stateSize(); index++) {
+            state.add(0.0);
+        }
+        return state;
+    }
+
+    // The state after one position.
+    //
+    // The state moves on its transition and the input enters it through the
+    // input vector. The state that is handed over is the state before the
+    // step, and the answer is the state after it.
+    public float64[] advance(float64[] state, float64 input) {
+        if (state.length != this.stateSize()) {
+            throw new LengthException("the state holds " + state.length + " components and the system holds " + this.stateSize() + " states");
+        }
+        float64[] next = [];
+        if (this.diagonalForm) {
+            for (int index = 0; index < this.factors.length; index++) {
+                next.add(this.factors[index] * state[index] + this.input[index] * input);
+            }
+            return next;
+        }
+        for (int row = 0; row < this.matrix.rows(); row++) {
+            float64 total = this.input[row] * input;
+            for (int column = 0; column < this.matrix.columns(); column++) {
+                total = total + this.matrix.at(row, column) * state[column];
+            }
+            next.add(total);
+        }
+        return next;
+    }
+
+    // The output the state and the input answer.
+    //
+    // The output is the overlap of the output vector with the state, plus
+    // the skip times the input. The skip is the part of the input that
+    // reaches the output without passing through the state.
+    public float64 output(float64[] state, float64 input) {
+        return this.stateOutput(state) + this.skip * input;
+    }
+
+    // The output the state answers on its own.
+    //
+    // The output is the overlap of the output vector with the state. The
+    // skip is not part of it, because the skip belongs to the input rather
+    // than to the state.
+    public float64 stateOutput(float64[] state) {
+        if (state.length != this.stateSize()) {
+            throw new LengthException("the state holds " + state.length + " components and the system holds " + this.stateSize() + " states");
+        }
+        float64 total = 0.0;
+        for (int index = 0; index < this.output.length; index++) {
+            total = total + this.output[index] * state[index];
+        }
+        return total;
+    }
+
+    // The factors of the diagonal form, one per state.
+    //
+    // The answer holds as many factors as the system has states. A dense
+    // system holds no factors and answers an empty list.
+    public float64[] stateFactors() {
+        float64[] copy = [];
+        for (int index = 0; index < this.factors.length; index++) {
+            copy.add(this.factors[index]);
+        }
+        return copy;
+    }
+
+    // The transition matrix of the dense form.
+    //
+    // The answer is a copy, so a write to it leaves the system alone. A
+    // diagonal system holds no matrix and answers a matrix without rows.
+    public Matrix transitionMatrix() {
+        return this.matrix.copied();
+    }
+
+    // The vector that lets the input into the state.
+    public float64[] inputVector() {
+        float64[] copy = [];
+        for (int index = 0; index < this.input.length; index++) {
+            copy.add(this.input[index]);
+        }
+        return copy;
+    }
+
+    // The vector that reads the state.
+    public float64[] outputVector() {
+        float64[] copy = [];
+        for (int index = 0; index < this.output.length; index++) {
+            copy.add(this.output[index]);
+        }
+        return copy;
+    }
+
+    // The part of the input that reaches the output without the state.
+    public float64 skip() {
+        return this.skip;
+    }
+}
+
+// A system whose state moves on one factor per state.
+//
+// The factors hold one value per state, the input vector holds one value
+// per state and the output vector holds one value per state.
+public StateTransition diagonalTransition(float64[] stateFactors, float64[] inputVector, float64[] outputVector, float64 skip) {
+    return new StateTransition(stateFactors, new Matrix(0, 0), inputVector, outputVector, skip);
+}
+
+// A system whose state moves on a whole matrix.
+//
+// The matrix holds one row and one column per state, the input vector holds
+// one value per state and the output vector holds one value per state.
+public StateTransition denseTransition(Matrix transitionMatrix, float64[] inputVector, float64[] outputVector, float64 skip) {
+    return new StateTransition([], transitionMatrix, inputVector, outputVector, skip);
+}
+
+// The transition matrix of a system whose transition is a diagonal with a
+// correction of a small rank.
+//
+// The transition of such a system is the diagonal of the states with a
+// correction subtracted from it. The correction is given by two matrices:
+// the left one holds one row per rank and the right one holds one row per
+// rank. The correction of a cell is the sum over the rank of the product of
+// the two rows.
+//
+// The two matrices have to hold the same number of rows, and every row has
+// to hold as many components as the diagonal.
+public Matrix structuredTransitionMatrix(float64[] diagonal, float64[][] leftCorrection, float64[][] rightCorrection) {
+    if (diagonal.length == 0) {
+        throw new ArgumentException("the system needs at least one state, not none");
+    }
+    if (leftCorrection.length != rightCorrection.length) {
+        throw new LengthException("the left correction holds " + leftCorrection.length + " rows and the right one holds " + rightCorrection.length);
+    }
+    for (int rank = 0; rank < leftCorrection.length; rank++) {
+        if (leftCorrection[rank].length != diagonal.length || rightCorrection[rank].length != diagonal.length) {
+            throw new LengthException("every row of the correction holds as many components as the system has states, not " + leftCorrection[rank].length + " and " + rightCorrection[rank].length);
+        }
+    }
+    int size = diagonal.length;
+    Matrix matrix = new Matrix(size, size);
+    for (int row = 0; row < size; row++) {
+        for (int column = 0; column < size; column++) {
+            float64 correction = 0.0;
+            for (int rank = 0; rank < leftCorrection.length; rank++) {
+                correction = correction + leftCorrection[rank][row] * rightCorrection[rank][column];
+            }
+            float64 value = -correction;
+            if (row == column) {
+                value = value + diagonal[row];
+            }
+            matrix.set(row, column, value);
+        }
+    }
+    return matrix;
+}

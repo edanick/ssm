@@ -1,0 +1,16 @@
+{
+    "name": "ssm",
+    "version": "0.1.0",
+    "description": "State-space models: the discretization of a continuous system, the discrete transition, the recurrence, the convolution kernel, the associative scan and the input-dependent system",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "type": "quicksilver",
+    "entry": "src/discretization.sr",
+    "sources": [
+        "src"
+    ],
+    "imports": [
+        "deps/ndarray.qs"
+    ],
+    "output": "ssm.qs"
+}

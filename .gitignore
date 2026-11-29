@@ -1,0 +1,3 @@
+# Build/test artifacts
+tests/output/
+*.exe

@@ -1,0 +1,114 @@
+mod export kernel;
+
+import * from math;
+
+import * from ndarray;
+
+import * from system;
+
+import { ArgumentException } from exception;
+
+// The impulse response of a transition.
+//
+// The response is what the system answers when the input is a single one at
+// the first position and nothing afterwards. Its value at the lag of a
+// position is the overlap of the output vector with the state the system
+// reaches after that many steps.
+//
+// The response is the same for the diagonal form and for the dense form, and
+// it is the same for a system that is stepped one position at a time and
+// for a system that is answered through the convolution below.
+//
+// The answer holds one value per lag, from the lag of zero upwards.
+public float64[] transitionKernel(StateTransition transition, int length) {
+    if (length <= 0) {
+        throw new ArgumentException("the response holds at least one lag, not " + length);
+    }
+    float64[] kernel = [];
+    if (transition.isDiagonal()) {
+        float64[] factors = transition.stateFactors();
+        float64[] input = transition.inputVector();
+        float64[] output = transition.outputVector();
+        // The power of every factor starts at one and grows with the lag, so
+        // that the response of every lag costs one multiplication per state.
+        float64[] powers = [];
+        for (int index = 0; index < factors.length; index++) {
+            powers.add(1.0);
+        }
+        for (int lag = 0; lag < length; lag++) {
+            float64 total = 0.0;
+            for (int index = 0; index < factors.length; index++) {
+                total = total + output[index] * input[index] * powers[index];
+            }
+            kernel.add(total);
+            for (int index = 0; index < factors.length; index++) {
+                powers[index] = powers[index] * factors[index];
+            }
+        }
+        return kernel;
+    }
+    Matrix matrix = transition.transitionMatrix();
+    float64[] input = transition.inputVector();
+    float64[] output = transition.outputVector();
+    // The column starts as the input vector and is multiplied by the
+    // transition once per lag, so that it holds the transition applied to
+    // the input as many times as the lag.
+    float64[] column = [];
+    for (int index = 0; index < input.length; index++) {
+        column.add(input[index]);
+    }
+    for (int lag = 0; lag < length; lag++) {
+        float64 total = 0.0;
+        for (int index = 0; index < column.length; index++) {
+            total = total + output[index] * column[index];
+        }
+        kernel.add(total);
+        float64[] next = [];
+        for (int row = 0; row < matrix.rows(); row++) {
+            float64 value = 0.0;
+            for (int column2 = 0; column2 < matrix.columns(); column2++) {
+                value = value + matrix.at(row, column2) * column[column2];
+            }
+            next.add(value);
+        }
+        column = next;
+    }
+    return kernel;
+}
+
+// The convolution of a sequence with a response.
+//
+// The output of a position is the overlap of the response with the inputs
+// that came before it, and the skip is added to every position.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] convolveWithKernel(float64[] inputs, float64[] kernel, float64 skip) {
+    float64[] outputs = [];
+    for (int position = 0; position < inputs.length; position++) {
+        float64 total = skip * inputs[position];
+        int lastLag = kernel.length;
+        if (lastLag > position + 1) {
+            lastLag = position + 1;
+        }
+        for (int lag = 0; lag < lastLag; lag++) {
+            total = total + kernel[lag] * inputs[position - lag];
+        }
+        outputs.add(total);
+    }
+    return outputs;
+}
+
+// The outputs of a system over a sequence of inputs, computed through the
+// response of the system.
+//
+// The answer is the same as the one of the recurrence, and it costs one
+// convolution rather than one step of the state per position.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runTransitionByKernel(StateTransition transition, float64[] inputs) {
+    if (inputs.length == 0) {
+        return [];
+    }
+    float64[] kernel = transitionKernel(transition, inputs.length);
+    return convolveWithKernel(inputs, kernel, transition.skip());
+}

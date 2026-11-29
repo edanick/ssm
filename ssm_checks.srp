@@ -1,0 +1,16 @@
+{
+    "name": "ssm_checks",
+    "version": "0.1.0",
+    "description": "Checks for the state-space model bundle",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "entry": "tests/ssm_checks.sr",
+    "sources": [
+        "tests/ssm_checks.sr"
+    ],
+    "imports": [
+        "deps/ndarray.qs",
+        "ssm.qs"
+    ],
+    "output": "tests/output/ssm_checks.exe"
+}

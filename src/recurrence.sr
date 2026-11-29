@@ -1,0 +1,90 @@
+mod export recurrence;
+
+import * from ndarray;
+
+import * from system;
+
+import { LengthException } from exception;
+
+// The answers of a system over a sequence of inputs, and the state the
+// system ends in.
+public class TransitionRun {
+    private prop float64[] outputs;
+    private prop float64[] finalState;
+
+    construct(float64[] outputs, float64[] finalState) {
+        this.outputs = outputs;
+        this.finalState = finalState;
+    }
+
+    // The output of every position.
+    public float64[] outputs() {
+        float64[] copy = [];
+        for (int index = 0; index < this.outputs.length; index++) {
+            copy.add(this.outputs[index]);
+        }
+        return copy;
+    }
+
+    // The state the system ends in.
+    //
+    // A caller that reads a sequence one position at a time keeps this state
+    // and hands it over as the starting state of the next call.
+    public float64[] finalState() {
+        float64[] copy = [];
+        for (int index = 0; index < this.finalState.length; index++) {
+            copy.add(this.finalState[index]);
+        }
+        return copy;
+    }
+}
+
+// The outputs of a system over a sequence of inputs.
+//
+// The system starts from a state of nothing, so the first position is
+// answered from the input alone.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runTransition(StateTransition transition, float64[] inputs) {
+    return runTransitionFrom(transition, transition.initialState(), inputs);
+}
+
+// The outputs of a system over a sequence of inputs, starting from a state
+// the caller holds.
+//
+// The answer holds one output per position, in the order of the inputs.
+public float64[] runTransitionFrom(StateTransition transition, float64[] initialState, float64[] inputs) {
+    if (initialState.length != transition.stateSize()) {
+        throw new LengthException("the state holds " + initialState.length + " components and the system holds " + transition.stateSize() + " states");
+    }
+    float64[] state = initialState;
+    float64[] outputs = [];
+    for (int position = 0; position < inputs.length; position++) {
+        state = transition.advance(state, inputs[position]);
+        outputs.add(transition.output(state, inputs[position]));
+    }
+    return outputs;
+}
+
+// The outputs of a system over a sequence of inputs and the state the
+// system ends in.
+//
+// The system starts from a state of nothing.
+public TransitionRun runTransitionWithState(StateTransition transition, float64[] inputs) {
+    return runTransitionFromWithState(transition, transition.initialState(), inputs);
+}
+
+// The outputs of a system over a sequence of inputs and the state the
+// system ends in, starting from a state the caller holds.
+public TransitionRun runTransitionFromWithState(StateTransition transition, float64[] initialState, float64[] inputs) {
+    if (initialState.length != transition.stateSize()) {
+        throw new LengthException("the state holds " + initialState.length + " components and the system holds " + transition.stateSize() + " states");
+    }
+    float64[] state = initialState;
+    float64[] outputs = [];
+    for (int position = 0; position < inputs.length; position++) {
+        state = transition.advance(state, inputs[position]);
+        outputs.add(transition.output(state, inputs[position]));
+    }
+    return new TransitionRun(outputs, state);
+}
