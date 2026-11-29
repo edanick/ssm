@@ -1,4 +1,4 @@
-# ssm
+# State Space Models (SSM)
 
 The state-space capability of the Silver numerical stack. It owns the
 continuous-time system, the rules that turn it into a discrete one, the
